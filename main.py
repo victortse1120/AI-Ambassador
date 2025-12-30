@@ -5,8 +5,10 @@ import os
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
+from langchain_aws import ChatBedrock
 from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain.agents import create_agent
+from langchain.tools import tool
 
 load_dotenv()
 
@@ -25,7 +27,7 @@ llm = HuggingFaceEndpoint(
     timeout=10,
     provider="auto",  # let Hugging Face choose the best provider for you
 )
-model = ChatHuggingFace(llm=llm)
+model = ChatBedrock(model="anthropic.claude-3-5-sonnet-20240620-v1:0")
 embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-mpnet-base-v2")
 vector_store = Chroma(
     collection_name="documents",
@@ -189,15 +191,37 @@ def query_model():
     if not user_query:
         return jsonify({"error": "Query string is required."}), 400
 
-    results = vector_store.similarity_search(
-        user_query,
-        k=2,
+    # results = vector_store.similarity_search(
+    #     user_query,
+    #     k=2,
+    # )
+    # print("\n---break---\n".join([doc.page_content for doc in results]))
+    # context = "\n".join([doc.page_content for doc in results])
+    # prompt = f"As a hotel staff member, respond to the following inquiry:\n\nUser: {user_query}\n\nKnowledge:\n{context}\n\nResponse:"
+    tools = [retrieve_context]
+    prompt = (
+        "You have access to a tool that retrieves context from a blog post. "
+        "Use the tool to help answer user queries."
     )
-    print("\n---break---\n".join([doc.page_content for doc in results]))
-    context = "\n".join([doc.page_content for doc in results])
-    prompt = f"As a hotel staff member, respond to the following inquiry:\n\nUser: {user_query}\n\nKnowledge:\n{context}\n\nResponse:"
-    ai_msg = model.invoke([HumanMessage(content=prompt)])
-    return jsonify({"response": ai_msg.content}), 200
+    agent = create_agent(model, tools, system_prompt=prompt)
+    for event in agent.stream(
+        {"messages": [{"role": "user", "content": user_query}]},
+        stream_mode="values",
+    ):
+        event["messages"][-1].pretty_print()
+    # ai_msg = model.invoke([HumanMessage(content=prompt)])
+    return jsonify({"response": event["message"][-1]}), 200
+
+
+@tool(response_format="content_and_artifact")
+def retrieve_context(query: str):
+    """Retrieve information to help answer a query."""
+    retrieved_docs = vector_store.similarity_search(query, k=2)
+    serialized = "\n\n".join(
+        (f"Source: {doc.metadata}\nContent: {doc.page_content}")
+        for doc in retrieved_docs
+    )
+    return serialized, retrieved_docs
 
 
 if __name__ == "__main__":
